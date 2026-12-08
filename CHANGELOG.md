@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.3.4] - 2026-12-07
+- **Security**: the Markdown preview rejected `javascript:`/`vbscript:` links with a prefix check, but WebKit strips control characters from inside a scheme at navigation time, so a link like `java<tab>script:…` slipped through and could run script. URL handling is now a strict allowlist (`http`, `https`, `mailto`, plus relative paths and in-page anchors); everything else is neutralised
+- **Security**: the preview now has a navigation delegate — web links open in your default browser instead of hijacking the preview pane, and any other navigation is blocked
+- **Fix**: Replace All is now a single undoable edit (it previously changed the text without registering undo)
+
 ## [2.3.3] - 2026-11-13
 - **Fix**: hidden Markdown markers no longer leave gaps. `**`, `*`, `~~`, backticks, `## `, `> ` and a link's `[` `](url)` were painted invisible but kept their full width, so `**brown**` showed as "  brown  ". Hidden markers now take almost no space and reappear at full size when the cursor enters them
 
