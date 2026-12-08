@@ -297,9 +297,11 @@ static const CGFloat kRulerWidth = 50.0;
                                                                 options:NSCaseInsensitiveSearch
                                                                   range:NSMakeRange(0, original.length)];
     if (![result isEqualToString:original]) {
-        [_targetTextView.textStorage replaceCharactersInRange:NSMakeRange(0, original.length)
-                                                   withString:result];
-        [_targetTextView didChangeText];
+        NSRange full = NSMakeRange(0, original.length);
+        if ([_targetTextView shouldChangeTextInRange:full replacementString:result]) {
+            [_targetTextView.textStorage replaceCharactersInRange:full withString:result];
+            [_targetTextView didChangeText];
+        }
     }
     _lastFoundLocation = 0;
 }
@@ -438,7 +440,7 @@ static const CGFloat kRulerWidth = 50.0;
 // MARK: - Application Delegate / Main Editor Window
 // ============================================================
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NPTextViewDelegate, NSWindowDelegate, WKScriptMessageHandler, NSToolbarDelegate, NSMenuDelegate, DropTargetDelegate>
+@interface AppDelegate : NSObject <NSApplicationDelegate, NPTextViewDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSToolbarDelegate, NSMenuDelegate, DropTargetDelegate>
 @property (nonatomic, strong) NSWindow              *window;
 @property (nonatomic, strong) NSTextView            *textView;
 @property (nonatomic, strong) NSScrollView          *scrollView;
@@ -653,6 +655,7 @@ static NSString *const kCustomTextColorKey     = @"CustomTextColor";
     wkConfig.userContentController = ucc;
     _previewWebView = [[WKWebView alloc] initWithFrame:editFrame configuration:wkConfig];
     _previewWebView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    _previewWebView.navigationDelegate = self;
     _previewWebView.hidden           = YES;
 
     [_window.contentView addSubview:_scrollView];
@@ -2075,6 +2078,32 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 - (IBAction)previewFontSizeDown:(id)sender  { [self setPreviewFontSizeTo:_previewFontSize - 1.0]; }
 - (IBAction)previewFontSizeReset:(id)sender { [self setPreviewFontSizeTo:kPreviewFontSizeDefault]; }
 
+// ── WKNavigationDelegate ──────────────────────────────────
+
+// The preview renders untrusted Markdown, so constrain where it can navigate:
+// allow our own loadHTMLString render, hand real web links to the user's
+// browser instead of hijacking the preview, and cancel everything else.
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *url = navigationAction.request.URL;
+
+    // The initial loadHTMLString render and in-page anchor jumps are "Other".
+    if (navigationAction.navigationType == WKNavigationTypeOther) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"]  ||
+        [scheme isEqualToString:@"https"] ||
+        [scheme isEqualToString:@"mailto"]) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
+}
+
 // ── WKScriptMessageHandler ────────────────────────────────
 
 - (void)userContentController:(WKUserContentController *)userContentController
@@ -2144,19 +2173,42 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     return [s copy];
 }
 
-// Reject URL schemes that could execute script in the preview WKWebView.
-// Input has already been HTML-escaped, so a bare scheme can't contain quotes.
+// Only allow URL schemes that are safe to open from the preview WKWebView.
+// A denylist is not enough: WebKit strips control characters (tab, newline,
+// CR) from inside a scheme at navigation time, so "java\tscript:…" would slip
+// past a hasPrefix:@"javascript:" check and then execute. We compare against an
+// allowlist after stripping control/whitespace from the scheme, and let
+// relative paths (assets/…) and in-page anchors (#…) through untouched.
 - (NSString *)sanitizeURL:(NSString *)url {
     NSString *trimmed = [url stringByTrimmingCharactersInSet:
-                         [NSCharacterSet whitespaceCharacterSet]];
-    NSString *lower = trimmed.lowercaseString;
-    if ([lower hasPrefix:@"javascript:"] ||
-        [lower hasPrefix:@"vbscript:"]   ||
-        [lower hasPrefix:@"data:"]       ||
-        [lower hasPrefix:@"file:"]) {
-        return @"#";
-    }
-    return trimmed;
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return @"#";
+    if ([trimmed hasPrefix:@"#"]) return trimmed;             // in-page anchor
+
+    NSRange colon = [trimmed rangeOfString:@":"];
+    if (colon.location == NSNotFound) return trimmed;         // relative path
+
+    // A '/' or '?' before the first ':' means the ':' is in a path/query, not a
+    // scheme (e.g. "foo/bar:baz"); such URLs are relative and safe.
+    NSRange slash = [trimmed rangeOfString:@"/"];
+    NSRange query = [trimmed rangeOfString:@"?"];
+    if ((slash.location != NSNotFound && slash.location < colon.location) ||
+        (query.location != NSNotFound && query.location < colon.location))
+        return trimmed;
+
+    NSString *scheme = [trimmed substringToIndex:colon.location];
+    scheme = [[scheme componentsSeparatedByCharactersInSet:
+               [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+              componentsJoinedByString:@""];
+    scheme = [[scheme componentsSeparatedByCharactersInSet:
+               [NSCharacterSet controlCharacterSet]]
+              componentsJoinedByString:@""];
+    scheme = scheme.lowercaseString;
+
+    static NSSet<NSString *> *allowed;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ allowed = [NSSet setWithArray:@[@"http", @"https", @"mailto"]]; });
+    return [allowed containsObject:scheme] ? trimmed : @"#";
 }
 
 // ── Emoji shortcodes ──────────────────────────────────────
