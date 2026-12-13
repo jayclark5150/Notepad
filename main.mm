@@ -437,6 +437,20 @@ static const CGFloat kRulerWidth = 50.0;
 @end
 
 // ============================================================
+// MARK: - Offscreen PDF Renderer
+// ============================================================
+// Renders a standalone HTML string to a paginated PDF using an offscreen
+// WKWebView. The web view must finish loading before the PDF is produced, so
+// the renderer keeps itself alive (via a static set) until the print operation
+// completes, then releases itself.
+@interface ExportPDFRenderer : NSObject <WKNavigationDelegate>
+- (void)renderHTML:(NSString *)html
+           baseURL:(NSURL *)baseURL
+             toPDF:(NSString *)destPath
+           onError:(void (^)(NSString *message))onError;
+@end
+
+// ============================================================
 // MARK: - Application Delegate / Main Editor Window
 // ============================================================
 
@@ -469,6 +483,7 @@ static const CGFloat kRulerWidth = 50.0;
 @property (nonatomic, assign) BOOL                   isHighlighting;
 // New features
 @property (nonatomic, assign) BOOL                   typewriterMode;
+@property (nonatomic, assign) BOOL                   focusMode;
 @property (nonatomic, strong) NSPopUpButton         *headingStylePopup;
 @property (nonatomic, strong) NSMenu                *recentSubmenu;
 @property (nonatomic, strong) NSPanel               *prefsPanel;
@@ -488,6 +503,8 @@ static const CGFloat   kColumnWidthDefault     = 720.0;
 static const CGFloat   kColumnWidthMin         = 300.0;
 static const CGFloat   kColumnWidthMax         = 1200.0;
 static NSString *const kCustomTextColorKey     = @"CustomTextColor";
+static NSString *const kWordGoalKey            = @"WordGoal";   // 0 = no goal
+static NSString *const kFocusModeKey           = @"FocusMode";
 
 @implementation AppDelegate
 
@@ -516,6 +533,7 @@ static NSString *const kCustomTextColorKey     = @"CustomTextColor";
     double savedSpacing = [[NSUserDefaults standardUserDefaults] doubleForKey:kLineSpacingKey];
     if (savedSpacing >= 0) _currentLineSpacing = savedSpacing;
     _typewriterMode = [[NSUserDefaults standardUserDefaults] boolForKey:kTypewriterModeKey];
+    _focusMode      = [[NSUserDefaults standardUserDefaults] boolForKey:kFocusModeKey];
     double savedColWidth = [[NSUserDefaults standardUserDefaults] doubleForKey:kColumnWidthKey];
     _columnWidth = (savedColWidth >= kColumnWidthMin && savedColWidth <= kColumnWidthMax)
                        ? savedColWidth : kColumnWidthDefault;
@@ -957,8 +975,20 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 }
 
 - (NSColor *)iaTextColor {
-    if (_customTextColor) return _customTextColor;
-    return [self isDarkMode] ? [NSColor whiteColor] : [NSColor blackColor];
+    BOOL dark = [self isDarkMode];
+    NSColor *fallback = dark ? [NSColor whiteColor] : [NSColor blackColor];
+    if (!_customTextColor) return fallback;
+    // A custom colour is kept across light/dark, but only when it stays legible
+    // against the current background (black in dark mode, white in light mode).
+    // Otherwise a near-black custom colour would vanish on the dark background
+    // (and a near-white one on the light background), so fall back to the
+    // appearance default instead of showing invisible text.
+    NSColor *c = [_customTextColor colorUsingColorSpace:[NSColorSpace sRGBColorSpace]];
+    if (!c) return fallback;
+    CGFloat lum = 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent;
+    if (dark  && lum < 0.35) return fallback;
+    if (!dark && lum > 0.65) return fallback;
+    return _customTextColor;
 }
 
 - (NSColor *)iaHeadingColor {
@@ -1263,6 +1293,12 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     twItem.target = self;
     twItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
+    NSMenuItem *focusItem = [viewMenu addItemWithTitle:@"Focus Mode"
+                                                action:@selector(toggleFocusMode:)
+                                         keyEquivalent:@"f"];
+    focusItem.target = self;
+    focusItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+
     [viewMenu addItem:[NSMenuItem separatorItem]];
 
     _previewMenuItem = [viewMenu addItemWithTitle:@"Show Preview"
@@ -1442,6 +1478,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 - (void)textViewDidChangeSelection:(NSNotification *)note {
     [self updateStatusBar];
     if (_typewriterMode && _editMode) [self scrollCursorToCenter];
+    if (_focusMode && _editMode) [self applyFocusMode];
     if (!_isHighlighting && ![self isRichTextMode] && _editMode) {
         if (_suppressSelectionFormat) {
             _suppressSelectionFormat = NO;
@@ -1776,15 +1813,26 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     if (item.action == @selector(findNextOccurrence:) ||
         item.action == @selector(findPreviousOccurrence:))
         return _findReplace.findField.stringValue.length > 0;
-    if (item.action == @selector(exportAsHTML:)  ||
-        item.action == @selector(exportAsPDF:)   ||
-        item.action == @selector(exportAsWord:)  ||
+    // HTML and PDF export natively (no external tool), so they only need a
+    // plain-text/Markdown document. Word/ePub/LaTeX still require Pandoc.
+    if (item.action == @selector(exportAsHTML:) ||
+        item.action == @selector(exportAsPDF:))
+        return ![self isRichTextMode];
+    if (item.action == @selector(exportAsWord:)  ||
         item.action == @selector(exportAsEPUB:)  ||
         item.action == @selector(exportAsLatex:))
-        return ![self isRichTextMode];
+        return ![self isRichTextMode] && [self findPandoc] != nil;
     if (item.action == @selector(toggleBoldface:) || item.action == @selector(toggleItalic:) ||
         item.action == @selector(toggleUnderline:) || item.action == @selector(toggleStrikethrough:))
         return [self canApplyInlineStyle:item.action];
+    if (item.action == @selector(toggleTypewriterMode:)) {
+        item.state = _typewriterMode ? NSControlStateValueOn : NSControlStateValueOff;
+        return YES;
+    }
+    if (item.action == @selector(toggleFocusMode:)) {
+        item.state = _focusMode ? NSControlStateValueOn : NSControlStateValueOff;
+        return ![self isRichTextMode];
+    }
     return YES;
 }
 
@@ -1828,6 +1876,41 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     [[NSUserDefaults standardUserDefaults] setBool:_typewriterMode forKey:kTypewriterModeKey];
 }
 
+// ── Focus Mode ────────────────────────────────────────────
+// Dims everything except the paragraph containing the insertion point. Uses
+// the layout manager's temporary attributes, which affect display only, so the
+// document text and its real attributes (and undo) are untouched.
+
+- (IBAction)toggleFocusMode:(id)sender {
+    (void)sender;
+    _focusMode = !_focusMode;
+    [[NSUserDefaults standardUserDefaults] setBool:_focusMode forKey:kFocusModeKey];
+    [self applyFocusMode];
+}
+
+- (NSRange)focusedParagraphRange {
+    NSString *s = _textView.string;
+    NSRange sel = _textView.selectedRange;
+    NSUInteger loc = (sel.location == NSNotFound) ? 0 : MIN(sel.location, s.length);
+    return [s paragraphRangeForRange:NSMakeRange(loc, 0)];
+}
+
+- (void)applyFocusMode {
+    NSLayoutManager *lm = _textView.layoutManager;
+    NSUInteger len = _textView.string.length;
+    NSRange whole = NSMakeRange(0, len);
+
+    // Always clear first so turning the mode off (or in rich-text documents)
+    // restores full contrast.
+    [lm removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:whole];
+    if (!_focusMode || [self isRichTextMode] || len == 0) return;
+
+    NSColor *dim = [NSColor tertiaryLabelColor];
+    [lm addTemporaryAttribute:NSForegroundColorAttributeName value:dim forCharacterRange:whole];
+    NSRange focus = [self focusedParagraphRange];
+    [lm removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:focus];
+}
+
 - (void)scrollCursorToCenter {
     NSRange sel = _textView.selectedRange;
     if (sel.location == NSNotFound) return;
@@ -1852,7 +1935,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 
 - (IBAction)showPreferences:(id)sender {
     if (_prefsPanel) { [_prefsPanel makeKeyAndOrderFront:nil]; return; }
-    _prefsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,300,280)
+    _prefsPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,300,400)
                                              styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable
                                                backing:NSBackingStoreBuffered defer:NO];
     _prefsPanel.title = @"Preferences";
@@ -1860,11 +1943,11 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSView *cv = _prefsPanel.contentView;
 
     // Font Family
-    NSTextField *famLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 232, 100, 20)];
+    NSTextField *famLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 352, 100, 20)];
     famLabel.stringValue = @"Font Family:"; famLabel.editable = NO; famLabel.bordered = NO;
     famLabel.backgroundColor = [NSColor clearColor];
     [cv addSubview:famLabel];
-    NSPopUpButton *famPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(120, 228, 160, 26)];
+    NSPopUpButton *famPop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(120, 348, 160, 26)];
     [famPop addItemsWithTitles:@[@"Monospaced", @"Sans-Serif", @"Serif"]];
     [famPop selectItemWithTitle:[_fontFamily isEqualToString:@"sans"] ? @"Sans-Serif" :
                                  [_fontFamily isEqualToString:@"serif"] ? @"Serif" : @"Monospaced"];
@@ -1872,29 +1955,37 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     [cv addSubview:famPop];
 
     // Font Size
-    NSTextField *szLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 192, 100, 20)];
+    NSTextField *szLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 312, 100, 20)];
     szLabel.stringValue = @"Font Size:"; szLabel.editable = NO; szLabel.bordered = NO;
     szLabel.backgroundColor = [NSColor clearColor];
     [cv addSubview:szLabel];
-    NSTextField *szField = [[NSTextField alloc] initWithFrame:NSMakeRect(120, 190, 60, 24)];
+    NSTextField *szField = [[NSTextField alloc] initWithFrame:NSMakeRect(120, 310, 60, 24)];
     szField.doubleValue = _currentFontSize; szField.tag = 101;
     szField.target = self; szField.action = @selector(prefsFontSizeChanged:);
     [cv addSubview:szField];
-    NSStepper *szStep = [[NSStepper alloc] initWithFrame:NSMakeRect(184, 190, 19, 24)];
+    NSStepper *szStep = [[NSStepper alloc] initWithFrame:NSMakeRect(184, 310, 19, 24)];
     szStep.minValue = 8; szStep.maxValue = 72; szStep.increment = 1;
     szStep.doubleValue = _currentFontSize; szStep.tag = 102;
     szStep.target = self; szStep.action = @selector(prefsFontSizeChanged:);
     [cv addSubview:szStep];
 
     // Typewriter
-    NSButton *twCheck = [[NSButton alloc] initWithFrame:NSMakeRect(20, 152, 260, 22)];
+    NSButton *twCheck = [[NSButton alloc] initWithFrame:NSMakeRect(20, 274, 260, 22)];
     [twCheck setButtonType:NSButtonTypeSwitch];
     twCheck.title = @"Typewriter Mode"; twCheck.state = _typewriterMode ? NSControlStateValueOn : NSControlStateValueOff;
     twCheck.target = self; twCheck.action = @selector(prefsTypewriterChanged:);
     [cv addSubview:twCheck];
 
+    // Focus Mode
+    NSButton *focusCheck = [[NSButton alloc] initWithFrame:NSMakeRect(20, 242, 260, 22)];
+    [focusCheck setButtonType:NSButtonTypeSwitch];
+    focusCheck.title = @"Focus Mode (dim all but current paragraph)";
+    focusCheck.state = _focusMode ? NSControlStateValueOn : NSControlStateValueOff;
+    focusCheck.target = self; focusCheck.action = @selector(prefsFocusModeChanged:);
+    [cv addSubview:focusCheck];
+
     // Spell check
-    NSButton *spCheck = [[NSButton alloc] initWithFrame:NSMakeRect(20, 120, 260, 22)];
+    NSButton *spCheck = [[NSButton alloc] initWithFrame:NSMakeRect(20, 210, 260, 22)];
     [spCheck setButtonType:NSButtonTypeSwitch];
     spCheck.title = @"Check Spelling While Typing";
     spCheck.state = _textView.continuousSpellCheckingEnabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -1902,22 +1993,62 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     [cv addSubview:spCheck];
 
     // Column Width
-    NSTextField *colLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 88, 120, 20)];
+    NSTextField *colLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 178, 120, 20)];
     colLabel.stringValue = @"Column Width:"; colLabel.editable = NO; colLabel.bordered = NO;
     colLabel.backgroundColor = [NSColor clearColor];
     [cv addSubview:colLabel];
-    NSTextField *colValue = [[NSTextField alloc] initWithFrame:NSMakeRect(210, 88, 70, 20)];
+    NSTextField *colValue = [[NSTextField alloc] initWithFrame:NSMakeRect(210, 178, 70, 20)];
     colValue.stringValue = [NSString stringWithFormat:@"%.0f px", _columnWidth];
     colValue.editable = NO; colValue.bordered = NO; colValue.alignment = NSTextAlignmentRight;
     colValue.backgroundColor = [NSColor clearColor]; colValue.tag = 103;
     [cv addSubview:colValue];
-    NSSlider *colSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(20, 60, 260, 22)];
+    NSSlider *colSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(20, 150, 260, 22)];
     colSlider.minValue = kColumnWidthMin; colSlider.maxValue = kColumnWidthMax;
     colSlider.doubleValue = _columnWidth; colSlider.tag = 104;
     colSlider.target = self; colSlider.action = @selector(prefsColumnWidthChanged:);
     [cv addSubview:colSlider];
 
+    // Word Goal (0 = off)
+    NSTextField *goalLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 110, 120, 20)];
+    goalLabel.stringValue = @"Word Goal:"; goalLabel.editable = NO; goalLabel.bordered = NO;
+    goalLabel.backgroundColor = [NSColor clearColor];
+    [cv addSubview:goalLabel];
+    NSInteger goal = [[NSUserDefaults standardUserDefaults] integerForKey:kWordGoalKey];
+    NSTextField *goalField = [[NSTextField alloc] initWithFrame:NSMakeRect(120, 108, 70, 24)];
+    goalField.integerValue = goal; goalField.tag = 105;
+    goalField.target = self; goalField.action = @selector(prefsWordGoalChanged:);
+    [cv addSubview:goalField];
+    NSStepper *goalStep = [[NSStepper alloc] initWithFrame:NSMakeRect(194, 108, 19, 24)];
+    goalStep.minValue = 0; goalStep.maxValue = 1000000; goalStep.increment = 50;
+    goalStep.integerValue = goal; goalStep.tag = 106;
+    goalStep.target = self; goalStep.action = @selector(prefsWordGoalChanged:);
+    [cv addSubview:goalStep];
+    NSTextField *goalHint = [[NSTextField alloc] initWithFrame:NSMakeRect(20, 80, 260, 18)];
+    goalHint.stringValue = @"0 turns the goal off."; goalHint.editable = NO; goalHint.bordered = NO;
+    goalHint.backgroundColor = [NSColor clearColor]; goalHint.font = [NSFont systemFontOfSize:10];
+    goalHint.textColor = [NSColor secondaryLabelColor];
+    [cv addSubview:goalHint];
+
     [_prefsPanel makeKeyAndOrderFront:nil];
+}
+
+- (IBAction)prefsWordGoalChanged:(id)sender {
+    NSView *cv = _prefsPanel.contentView;
+    NSTextField *field = (NSTextField *)[cv viewWithTag:105];
+    NSStepper   *step  = (NSStepper *)[cv viewWithTag:106];
+    if ([sender isKindOfClass:[NSStepper class]])
+        field.integerValue = step.integerValue;
+    else
+        step.integerValue = field.integerValue;
+    NSInteger goal = MAX(0, field.integerValue);
+    [[NSUserDefaults standardUserDefaults] setInteger:goal forKey:kWordGoalKey];
+    [self updateStatusBar];
+}
+
+- (IBAction)prefsFocusModeChanged:(id)sender {
+    _focusMode = ([(NSButton *)sender state] == NSControlStateValueOn);
+    [[NSUserDefaults standardUserDefaults] setBool:_focusMode forKey:kFocusModeKey];
+    [self applyFocusMode];
 }
 
 - (IBAction)prefsFontFamilyChanged:(id)sender {
@@ -1969,6 +2100,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     _previewMenuItem.title = _editMode ? @"Show Preview" : @"Show Editor";
     _previewResetScroll = YES;
     if (!_editMode) [self updatePreview];
+    else if (_focusMode) [self applyFocusMode];
 }
 
 - (void)schedulePreviewUpdate {
@@ -2463,6 +2595,41 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     return [s copy];
 }
 
+// ── YAML Front Matter ─────────────────────────────────────
+// A leading `---` on line 1, any lines, then a closing `---` or `...`. Only
+// recognized when a closing fence exists, so a lone `---` stays a thematic
+// break (CommonMark). Returns the number of leading lines the block spans, or
+// 0 if there is none.
+- (NSUInteger)frontMatterLineCount:(NSArray<NSString *> *)lines {
+    if (lines.count < 2) return 0;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    if (![[lines[0] stringByTrimmingCharactersInSet:ws] isEqualToString:@"---"])
+        return 0;
+    for (NSUInteger i = 1; i < lines.count; i++) {
+        NSString *t = [lines[i] stringByTrimmingCharactersInSet:ws];
+        if ([t isEqualToString:@"---"] || [t isEqualToString:@"..."]) return i + 1;
+    }
+    return 0;   // no closing fence → not front matter
+}
+
+// The `title:` value from a front-matter block (quotes stripped), or nil.
+- (NSString *)frontMatterTitle:(NSArray<NSString *> *)lines count:(NSUInteger)count {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceCharacterSet];
+    for (NSUInteger i = 1; i + 1 < count; i++) {   // between the two fences
+        NSRange colon = [lines[i] rangeOfString:@":"];
+        if (colon.location == NSNotFound) continue;
+        NSString *key = [[lines[i] substringToIndex:colon.location] stringByTrimmingCharactersInSet:ws];
+        if (![key.lowercaseString isEqualToString:@"title"]) continue;
+        NSString *val = [[lines[i] substringFromIndex:colon.location + 1] stringByTrimmingCharactersInSet:ws];
+        if (val.length >= 2 &&
+            ([val hasPrefix:@"\""] || [val hasPrefix:@"'"]) &&
+            [val hasSuffix:[val substringToIndex:1]])
+            val = [val substringWithRange:NSMakeRange(1, val.length - 2)];
+        return val.length ? val : nil;
+    }
+    return nil;
+}
+
 - (NSString *)markdownToHTML:(NSString *)rawMD {
     BOOL dark = [self isDarkMode];
     NSString *codeBg     = dark ? @"#242424" : @"#E8E6E3";
@@ -2472,6 +2639,11 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMutableString *out = [NSMutableString string];
     NSArray<NSString *> *lines = [rawMD componentsSeparatedByString:@"\n"];
     NSUInteger n = lines.count;
+
+    // Skip a leading YAML front-matter block; it is metadata, not body. The
+    // loop still indexes real document lines, so task-list data-line values
+    // stay correct.
+    NSUInteger fmCount = [self frontMatterLineCount:lines];
 
     __block BOOL inFence  = NO;
     __block BOOL inOL     = NO;
@@ -2519,7 +2691,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         if (inOL) { inOL = NO; olCounter = 0; }
     };
 
-    for (NSUInteger i = 0; i < n; i++) {
+    for (NSUInteger i = fmCount; i < n; i++) {
         NSString *line = lines[i];
 
         if (inFence) {
@@ -2987,6 +3159,17 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         }
     }];
 
+    // Dim a leading YAML front-matter block so it reads as metadata, not prose.
+    // Applied last so it overrides the per-line/inline passes above.
+    NSUInteger fmCount = [self frontMatterLineCount:lines];
+    if (fmCount) {
+        NSUInteger fmChars = 0;
+        for (NSUInteger k = 0; k < fmCount; k++) fmChars += [lines[k] length] + 1;
+        fmChars = MIN(fmChars, len);
+        [ts addAttribute:NSForegroundColorAttributeName value:dimColor
+                   range:NSMakeRange(0, fmChars)];
+    }
+
     [ts endEditing];
     _isHighlighting = NO;
 
@@ -3000,6 +3183,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         [typing removeObjectForKey:NSStrikethroughStyleAttributeName];
         _textView.typingAttributes = typing;
     }
+
+    // Re-apply focus dimming: this pass rewrote the real foreground colors the
+    // temporary attributes sit on top of.
+    if (_focusMode) [self applyFocusMode];
 }
 
 // ── Font helpers ──────────────────────────────────────────
@@ -3122,33 +3309,83 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 
 // ── Helpers ───────────────────────────────────────────────
 
-- (void)updateStatusBar {
-    NSString *text = _textView.string ?: @"";
-    NSUInteger chars = text.length;
-
-    NSUInteger words = 0;
+// Whitespace-delimited word count of an arbitrary string.
+- (NSUInteger)wordCountOf:(NSString *)text {
+    NSUInteger words = 0, len = text.length;
     BOOL inWord = NO;
-    for (NSUInteger i = 0; i < chars; i++) {
+    for (NSUInteger i = 0; i < len; i++) {
         unichar c = [text characterAtIndex:i];
         BOOL space = (c == ' ' || c == '\t' || c == '\n' || c == '\r');
         if (!space && !inWord) { words++; inWord = YES; }
         else if (space)        { inWord = NO; }
     }
+    return words;
+}
 
+- (void)updateStatusBar {
+    NSString *text = _textView.string ?: @"";
+
+    // Count the body only — a YAML front-matter block is metadata, not prose.
+    // Rich-text (.docx/.doc) documents never have Markdown front matter.
+    NSString *body = text;
+    if (![self isRichTextMode] && [_fileFormat isEqualToString:@"md"]) {
+        NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+        NSUInteger fmCount = [self frontMatterLineCount:lines];
+        if (fmCount) {
+            NSUInteger fmChars = 0;
+            for (NSUInteger k = 0; k < fmCount; k++) fmChars += [lines[k] length] + 1;
+            fmChars = MIN(fmChars, text.length);
+            body = [text substringFromIndex:fmChars];
+        }
+    }
+
+    NSUInteger chars = body.length;
+    NSUInteger words = [self wordCountOf:body];
+
+    // Cursor line/column are relative to the whole document.
     NSRange sel = _textView.selectedRange;
     NSUInteger pos = (sel.location == NSNotFound) ? 0 : sel.location;
     NSUInteger ln = 1, col = 1;
-    for (NSUInteger i = 0; i < pos && i < chars; i++) {
+    for (NSUInteger i = 0; i < pos && i < text.length; i++) {
         if ([text characterAtIndex:i] == '\n') { ln++; col = 1; }
         else                                    { col++; }
+    }
+
+    // Word count, with an optional goal: "Words: 420 / 1000 (42%) ✓".
+    NSInteger goal = [[NSUserDefaults standardUserDefaults] integerForKey:kWordGoalKey];
+    NSString *wordStr;
+    if (goal > 0) {
+        NSUInteger pct = (NSUInteger)((words * 100) / (NSUInteger)goal);
+        wordStr = [NSString stringWithFormat:@"Words: %lu / %ld (%lu%%)%@",
+            (unsigned long)words, (long)goal, (unsigned long)pct,
+            words >= (NSUInteger)goal ? @" ✓" : @""];
+    } else {
+        wordStr = [NSString stringWithFormat:@"Words: %lu", (unsigned long)words];
+    }
+
+    // Reading time at 200 wpm (Markdown/plain text only).
+    NSString *readStr = @"";
+    if (![self isRichTextMode] && words > 0) {
+        NSUInteger mins = (words + 199) / 200;
+        readStr = [NSString stringWithFormat:@"     ~%lu min read", (unsigned long)mins];
+    }
+
+    // Selection count replaces reading time while text is selected.
+    NSString *selStr = @"";
+    if (sel.location != NSNotFound && sel.length > 0) {
+        NSString *selText = [text substringWithRange:sel];
+        selStr = [NSString stringWithFormat:@"     Sel: %lu words, %lu chars",
+            (unsigned long)[self wordCountOf:selText], (unsigned long)selText.length];
+        readStr = @"";
     }
 
     NSString *ver = [[NSBundle mainBundle]
         objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
     NSString *fmt = _fileFormat ? _fileFormat.uppercaseString : @"TXT";
     _statusBar.stringValue = [NSString stringWithFormat:
-        @"v%@  [%@]     Words: %lu     Chars: %lu     Ln %lu, Col %lu",
-        ver, fmt, (unsigned long)words, (unsigned long)chars, (unsigned long)ln, (unsigned long)col];
+        @"v%@  [%@]     %@     Chars: %lu%@%@     Ln %lu, Col %lu",
+        ver, fmt, wordStr, (unsigned long)chars, readStr, selStr,
+        (unsigned long)ln, (unsigned long)col];
 }
 
 - (void)updateTitle {
@@ -3269,14 +3506,105 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     }];
 }
 
+// HTML and PDF export natively, reusing the Markdown preview renderer
+// (markdownToHTML:) so no external tool is required. Word/ePub/LaTeX still go
+// through Pandoc below.
+
+// A self-contained, light-theme HTML document for export: the preview markup
+// with its CSS inlined, copy buttons hidden, and task boxes made non-clickable.
+// A <base> tag pointing at the source directory lets relative image references
+// (assets/…) resolve.
+- (NSString *)standaloneExportHTML {
+    NSString *body  = [self markdownToHTML:_textView.string];
+
+    // Prefer a front-matter title:, else the file name, else "Untitled".
+    NSArray<NSString *> *lines = [_textView.string componentsSeparatedByString:@"\n"];
+    NSUInteger fmCount = [self frontMatterLineCount:lines];
+    NSString *title = fmCount ? [self frontMatterTitle:lines count:fmCount] : nil;
+    if (!title) title = _currentFilePath
+        ? _currentFilePath.lastPathComponent.stringByDeletingPathExtension
+        : @"Untitled";
+
+    NSString *baseTag = @"";
+    if (_currentFilePath) {
+        NSURL *dirURL = [NSURL fileURLWithPath:[_currentFilePath stringByDeletingLastPathComponent]
+                                   isDirectory:YES];
+        baseTag = [NSString stringWithFormat:@"<base href='%@'>", dirURL.absoluteString];
+    }
+
+    // Light theme always, so exported files read well on white paper / default
+    // browser backgrounds regardless of the app's current appearance.
+    return [NSString stringWithFormat:
+        @"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<title>%@</title>%@<style>"   // title is escaped below
+        "body{font-family:-apple-system,sans-serif;font-size:15px;line-height:1.7;"
+        "max-width:none;margin:0;padding:32px 48px;color:#000000;background:#FFFFFF;}"
+        "h1,h2,h3,h4,h5,h6{font-weight:700;margin-top:1.4em;margin-bottom:.3em;color:#2458A5;}"
+        "h1{font-size:1.7em;}h2{font-size:1.3em;}h3{font-size:1.1em;}"
+        "p{margin:.5em 0;}"
+        "code{font-family:Menlo,Monaco,monospace;background:#E8E6E3;color:inherit;padding:1px 5px;font-size:.88em;border-radius:4px;}"
+        "hr{border:none;border-top:1px solid #C8C6C3;margin:1.2em 0;}"
+        "del{opacity:.55;}"
+        "mark{background:#FFE680;color:inherit;padding:0 2px;border-radius:3px;}"
+        "sub,sup{line-height:0;}"
+        ".task{display:flex;align-items:baseline;gap:8px;margin:0 0 .3em 4px;}"
+        ".task input{width:15px;height:15px;margin:0;transform:translateY(2px);flex:none;pointer-events:none;}"
+        ".code-block{position:relative;border-radius:8px;margin:1em 0;overflow:hidden;}"
+        ".code-pre{margin:0;padding:14px 16px;font-family:Menlo,Monaco,monospace;font-size:.88em;overflow-x:auto;white-space:pre-wrap;overflow-wrap:break-word;background:#E8E6E3;color:inherit;}"
+        ".copy-btn{display:none;}"
+        "@media print{body{padding:0;}.code-pre,pre,blockquote,table{break-inside:avoid;}}"
+        "</style></head><body>%@</body></html>",
+        [self htmlEscape:title], baseTag, body];
+}
+
 - (IBAction)exportAsHTML:(id)sender {
-    [self exportWithExtension:@"html" displayName:@"HTML"
-                    extraArgs:@[@"--standalone"]];
+    (void)sender;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    UTType *uttype = [UTType typeWithFilenameExtension:@"html"];
+    if (uttype) panel.allowedContentTypes = @[uttype];
+    NSString *stem = _currentFilePath
+        ? _currentFilePath.lastPathComponent.stringByDeletingPathExtension
+        : @"Untitled";
+    panel.nameFieldStringValue = [stem stringByAppendingPathExtension:@"html"];
+
+    NSString *html = [self standaloneExportHTML];
+    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+        if (result != NSModalResponseOK) return;
+        NSError *err = nil;
+        [html writeToFile:panel.URL.path atomically:YES
+                 encoding:NSUTF8StringEncoding error:&err];
+        if (err) { [self showError:[NSString stringWithFormat:
+            @"Export to HTML failed:\n\n%@", err.localizedDescription]]; return; }
+        [[NSWorkspace sharedWorkspace] selectFile:panel.URL.path inFileViewerRootedAtPath:@""];
+    }];
 }
+
 - (IBAction)exportAsPDF:(id)sender {
-    [self exportWithExtension:@"pdf" displayName:@"PDF"
-                    extraArgs:@[]];
+    (void)sender;
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    UTType *uttype = [UTType typeWithFilenameExtension:@"pdf"];
+    if (uttype) panel.allowedContentTypes = @[uttype];
+    NSString *stem = _currentFilePath
+        ? _currentFilePath.lastPathComponent.stringByDeletingPathExtension
+        : @"Untitled";
+    panel.nameFieldStringValue = [stem stringByAppendingPathExtension:@"pdf"];
+
+    NSString *html = [self standaloneExportHTML];
+    NSURL *baseURL = _currentFilePath
+        ? [NSURL fileURLWithPath:[_currentFilePath stringByDeletingLastPathComponent]
+                     isDirectory:YES]
+        : nil;
+    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+        if (result != NSModalResponseOK) return;
+        ExportPDFRenderer *renderer = [[ExportPDFRenderer alloc] init];
+        [renderer renderHTML:html baseURL:baseURL toPDF:panel.URL.path
+                     onError:^(NSString *message) {
+            [self showError:[NSString stringWithFormat:
+                @"Export to PDF failed:\n\n%@", message]];
+        }];
+    }];
 }
+
 - (IBAction)exportAsWord:(id)sender {
     [self exportWithExtension:@"docx" displayName:@"Word"
                     extraArgs:@[]];
@@ -3299,6 +3627,80 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     alert.informativeText = message;
     alert.alertStyle      = NSAlertStyleCritical;
     [alert runModal];
+}
+
+@end
+
+// ============================================================
+// MARK: - ExportPDFRenderer implementation
+// ============================================================
+
+// Keeps live renderers alive until their async print operation finishes.
+static NSMutableArray<ExportPDFRenderer *> *gActivePDFRenderers;
+
+@implementation ExportPDFRenderer {
+    WKWebView                 *_web;
+    NSString                  *_destPath;
+    void (^_onError)(NSString *);
+}
+
+- (void)renderHTML:(NSString *)html
+           baseURL:(NSURL *)baseURL
+             toPDF:(NSString *)destPath
+           onError:(void (^)(NSString *))onError {
+    _destPath = [destPath copy];
+    _onError  = [onError copy];
+
+    // US Letter width in points (8.5in × 72). The width drives line wrapping and
+    // the PDF page size; createPDF captures the full content height.
+    WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    _web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 612, 792)
+                              configuration:cfg];
+    _web.navigationDelegate = self;
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gActivePDFRenderers = [NSMutableArray array]; });
+    [gActivePDFRenderers addObject:self];
+
+    [_web loadHTMLString:html baseURL:baseURL];
+}
+
+- (void)finishWithError:(NSString *)message {
+    if (message && _onError) _onError(message);
+    _web.navigationDelegate = nil;
+    [gActivePDFRenderers removeObject:self];   // releases self
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)navigation;
+    // Let layout and any images settle, then capture with WebKit's headless PDF
+    // API. (An offscreen print operation does not lay the content out and runs
+    // pagination away into blank pages, so createPDF is used instead.)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        WKPDFConfiguration *pdfCfg = [[WKPDFConfiguration alloc] init];
+        [webView createPDFWithConfiguration:pdfCfg completionHandler:^(NSData *data, NSError *err) {
+            if (err || !data) {
+                [self finishWithError:err.localizedDescription ?: @"PDF generation failed."];
+                return;
+            }
+            NSError *werr = nil;
+            [data writeToFile:self->_destPath options:NSDataWritingAtomic error:&werr];
+            if (werr) { [self finishWithError:werr.localizedDescription]; return; }
+            [[NSWorkspace sharedWorkspace] selectFile:self->_destPath inFileViewerRootedAtPath:@""];
+            [self finishWithError:nil];
+        }];
+    });
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    [self finishWithError:error.localizedDescription ?: @"Failed to render the document."];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    (void)webView; (void)navigation;
+    [self finishWithError:error.localizedDescription ?: @"Failed to render the document."];
 }
 
 @end

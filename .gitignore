@@ -3,3 +3,9 @@
 *.zip
 *.icns
 Notepad.app/
+
+# Local export / screenshot artifacts under docs (authored docs are .md)
+docs/*.html
+docs/*.pdf
+docs/*.tex
+docs/Screenshot*.png

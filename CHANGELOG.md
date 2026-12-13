@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.0] - 2026-12-12
+- **Fix (readability)**: a custom text color (Format > Text Color…) was applied in both light and dark mode, so a near-black color chosen in light mode made editor text invisible on the black dark-mode background (and a near-white color would vanish in light mode). The custom color is now kept only while it stays legible against the current background; otherwise the editor falls back to the appearance default (white in dark, black in light)
+- **Export: native HTML and PDF** — "Export as HTML…" and "Export as PDF…" no longer require Pandoc. They render the Markdown with the built-in preview engine: HTML is written as a self-contained, light-theme document; PDF is captured from the rendered page (US Letter width) via WebKit's headless `createPDF` API. Word, ePub and LaTeX still use Pandoc and are enabled only when it is installed
+- **YAML front matter** — a leading `---`…`---` (or `…`) block in a `.md` file is treated as metadata: it is dimmed in the editor, omitted from the rendered preview, excluded from word/character counts, and its `title:` is used for the preview/export title. A lone `---` with no closing fence stays a horizontal rule
+- **Writing stats & goals** — the status bar now shows estimated reading time (200 wpm) and, while text is selected, the selection's word/character count. Set an optional word goal in Preferences to see `Words: 420 / 1000 (42%)` with a ✓ when reached (0 turns it off)
+- **Focus Mode** (View ▸ Focus Mode, Cmd+Shift+F) — dims everything except the paragraph you are editing. Composes with Typewriter Mode; display-only, so it never changes the document
+
 ## [2.3.4] - 2026-12-07
 - **Security**: the Markdown preview rejected `javascript:`/`vbscript:` links with a prefix check, but WebKit strips control characters from inside a scheme at navigation time, so a link like `java<tab>script:…` slipped through and could run script. URL handling is now a strict allowlist (`http`, `https`, `mailto`, plus relative paths and in-page anchors); everything else is neutralised
 - **Security**: the preview now has a navigation delegate — web links open in your default browser instead of hijacking the preview pane, and any other navigation is blocked

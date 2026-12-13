@@ -75,6 +75,29 @@ Spec: `docs/preview-features.md`.
 | P21 | `## Heading` and `> quote` sit flush left when the cursor is on another line; `[link](https://example.com/long/url)` shows only "link" with no trailing gap | 2026-11-13 | F12 for line markers and links |
 | P22 | Click right after a hidden `**bold**` and type: new text is normal size and visible straight away | 2026-11-13 | Typing inherits the hidden tiny font |
 
+## Writing & export features (`main.mm`)
+
+Manual checks on a Mac (`make run`). Spec: `docs/writing-and-export-features.md`.
+
+| ID | Check | Added | Guards against |
+|---|---|---|---|
+| E1 | With Pandoc **not** installed, File > Export > Export as HTML… and Export as PDF… are enabled for a `.md`/`.txt` doc and produce valid files | 2026-12-12 | Native export still depending on Pandoc |
+| E2 | Exported HTML opens standalone in a browser: correct styling, no missing resources; referenced `assets/…` images show; task boxes render (not clickable) | 2026-12-12 | Broken standalone HTML |
+| E3 | Exported PDF opens in Preview, is a reasonable size (KB not MB), uses a light background in dark mode, and embeds referenced images | 2026-12-12 | F14: runaway blank-page PDF; dark / imageless PDF |
+| E4 | Export as HTML/PDF stays disabled for `.docx`/`.doc`; Word/ePub/LaTeX appear only when Pandoc is installed | 2026-12-12 | Rich-text export; dead Pandoc items |
+| Y1 | A file starting with a valid `---`…`---` block renders in preview with no stray rule and no metadata in the body | 2026-12-12 | Front matter rendered as content |
+| Y2 | The front-matter block is dimmed in the editor and stays fully editable; `title:` drives the preview/export title | 2026-12-12 | Front matter indistinguishable / title ignored |
+| Y3 | A lone `---` on line 1 with no closing fence renders as a normal horizontal rule | 2026-12-12 | False-positive front matter |
+| Y4 | Word/char counts ignore the front-matter block | 2026-12-12 | Metadata counted as prose |
+| S1 | Status bar shows reading time that tracks the word count (Markdown/plain text) | 2026-12-12 | Stale/incorrect reading time |
+| S2 | Setting a word goal in Preferences shows `current / goal (percent)` with ✓ when met; 0 disables it; value persists across launches | 2026-12-12 | Goal not applied/persisted |
+| S3 | Selecting text shows the selection's word/char count; deselecting reverts | 2026-12-12 | Selection count stuck |
+| G1 | Toggling Focus Mode (Cmd+Shift+F) dims all but the current paragraph; the View menu item shows a check; the setting persists | 2026-12-12 | Focus mode not applied/persisted |
+| G2 | Moving the caret re-focuses the new paragraph; typing stays responsive in a multi-thousand-word document | 2026-12-12 | Focus not tracking caret; lag |
+| G3 | With Focus Mode on, saving produces an identical file; undo/redo unaffected; it is a no-op in `.docx`/`.doc` | 2026-12-12 | Temporary attributes leaking into the document |
+| C1 | Set a near-black custom text color (Format > Text Color…) in light mode, then switch the Mac to dark mode: editor text stays visible (falls back to white). The reverse (near-white color, switch to light mode) stays visible too | 2026-12-12 | F13: custom color invisible against the opposite-appearance background |
+| C2 | A mid-tone custom color (e.g. a blue/green) is still honored in both light and dark mode | 2026-12-12 | Contrast guard being too aggressive |
+
 ## Findings log
 
 | ID | Date | Finding | Status |
@@ -91,3 +114,5 @@ Spec: `docs/preview-features.md`.
 | F10 | 2026-11-13 | Bold/Italic/Underline/Strikethrough toolbar buttons and menu items were always disabled: `toggleBoldface:` etc. are UIKit names with no handler in AppKit, so the responder chain found no target (present since 1.4.0). | Fixed in 2.3.2: handlers in AppDelegate (P14 to P16) |
 | F11 | 2026-11-13 | `Hi Jane` (a Word file without `.docx`) opened as [TXT]: format came from the extension only and the Latin-1 fallback accepts any bytes, so saving would have overwritten the document with garbage. | Fixed in 2.3.2: content sniffing (zip with `word/` = docx, OLE = doc, other zip or NUL bytes = refused) in `loadFileAtPath:` (P17 to P19) |
 | F12 | 2026-11-13 | WYSIWYM editor hid Markdown markers with the background colour only, so they kept their width: visible gaps around bold/italic/strike words, indented headings and quotes, long blank runs where link URLs were. | Fixed in 2.3.3: near-zero-width font for hidden markers (P20 to P22) |
+| F13 | 2026-12-12 | A custom text color (`CustomTextColor`) was returned by `iaTextColor` in both appearances. A near-black color saved in light mode (observed: RGB ≈ 0.003) rendered editor text invisible on the black dark-mode background. | Fixed in 2.4.0: `iaTextColor` keeps the custom color only when its luminance contrasts with the current background, else falls back to the appearance default (C1, C2) |
+| F14 | 2026-12-12 | Native PDF export printed an offscreen `WKWebView` via `printOperationWithPrintInfo:`. With no hosting window the content never laid out and pagination ran away, producing a 405 MB file of blank pages that Preview refused to open. | Fixed in 2.4.0: export uses WebKit's headless `createPDFWithConfiguration:` (valid, compact, single continuous page at Letter width). True multi-page pagination is a possible follow-up (E3) |
