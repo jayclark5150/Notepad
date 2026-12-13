@@ -4,6 +4,48 @@ Spec for `.github/workflows/release.yml` and `scripts/release-gate.sh`.
 Risk tier: **Medium** (software deployment change; runs unattended).
 Checks and findings: [`regression-checklist.md`](../regression-checklist.md).
 
+> **Current method: manual release.** The CI workflow below does not run — this
+> account cannot obtain GitHub-hosted macOS runners (`macos-14` is rejected as
+> "configuration not supported"; `macos-13` is accepted but no runner ever picks
+> up the job). No release run has ever succeeded (finding F2/F15). Until a
+> self-hosted runner is added or hosted macOS access is enabled, releases are cut
+> by hand with the steps below. The regression gate still applies — run the
+> portable checks locally first.
+
+## Manual release (step by step)
+
+From a clean checkout of the tagged commit (`main` at the release commit):
+
+```bash
+# 1. Versions must already match the tag in Info.plist, README badge, CHANGELOG.
+bash scripts/release-gate.sh pre vX.Y.Z
+
+# 2. Tag and push.
+git tag -a vX.Y.Z -m "Notepad X.Y.Z — <summary>"
+git push origin vX.Y.Z
+
+# 3. Build the DMG and hash it.
+make dmg
+shasum -a 256 Notepad.dmg          # note the hash
+
+# 4. Create the GitHub release with the DMG asset (name must be Notepad.dmg).
+gh release create vX.Y.Z Notepad.dmg --title "X.Y.Z" --notes "…"
+
+# 5. Verify the PUBLISHED asset hashes to the same value (R18).
+curl -sL -o /tmp/v.dmg \
+  "https://github.com/jayclark5150/Notepad/releases/download/vX.Y.Z/Notepad.dmg"
+shasum -a 256 /tmp/v.dmg           # must equal step 3
+
+# 6. Update the Homebrew tap cask: set version and sha256 to the above, in
+#    jayclark5150/homebrew-tap Casks/notepad.rb, and commit/push it.
+
+# 7. Confirm: brew update && brew upgrade --cask jayclark5150/tap/notepad
+```
+
+The DMG is **ad-hoc signed** (finding F3): on other Macs Gatekeeper blocks first
+launch, so the release notes and README tell users to run
+`xattr -cr /Applications/Notepad.app` once.
+
 ## Purpose
 
 Publish each `v*` tag as a GitHub release whose `Notepad.dmg` asset is exactly
