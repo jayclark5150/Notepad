@@ -1,5 +1,8 @@
 # Changelog
 
+## [2.5.0] - 2026-12-12
+- **Multiple document windows**: New (Cmd+N), New Window (Cmd+Shift+N), Open (Cmd+O), and Open Recent now each open in their own window instead of replacing the current document. Every window has its own file, edit/preview state, find panel, and unsaved-changes handling; Cmd+W closes just that window (prompting if it has unsaved changes), and Quit prompts for each window that still has changes. Internally the single app delegate was split into a slim `AppDelegate` that owns the global menu and the set of open windows, and an `EditorWindowController` per document; menu commands route to the focused window through the responder chain.
+
 ## [2.4.0] - 2026-12-12
 - **Fix (readability)**: a custom text color (Format > Text Color…) was applied in both light and dark mode, so a near-black color chosen in light mode made editor text invisible on the black dark-mode background (and a near-white color would vanish in light mode). The custom color is now kept only while it stays legible against the current background; otherwise the editor falls back to the appearance default (white in dark, black in light)
 - **Export: native HTML and PDF** — "Export as HTML…" and "Export as PDF…" no longer require Pandoc. They render the Markdown with the built-in preview engine: HTML is written as a self-contained, light-theme document; PDF is captured from the rendered page (US Letter width) via WebKit's headless `createPDF` API. Word, ePub and LaTeX still use Pandoc and are enabled only when it is installed

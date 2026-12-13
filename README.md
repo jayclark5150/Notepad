@@ -2,7 +2,7 @@
 
 A document editor for macOS. Open and edit plain text, Markdown, and Word documents in a distraction-free, centered writing environment with seamless live Markdown rendering.
 
-![macOS](https://img.shields.io/badge/macOS-12.0%2B-blue) ![Architecture](https://img.shields.io/badge/arch-arm64-green) ![Version](https://img.shields.io/badge/version-2.4.0-orange)
+![macOS](https://img.shields.io/badge/macOS-12.0%2B-blue) ![Architecture](https://img.shields.io/badge/arch-arm64-green) ![Version](https://img.shields.io/badge/version-2.5.0-orange)
 
 ## Features
 
@@ -13,6 +13,7 @@ A document editor for macOS. Open and edit plain text, Markdown, and Word docume
 - **Legacy Word** (.doc) — opens as read-only text extraction; use Save As to save as .docx or .txt
 
 ### Editor
+- **Multiple windows** — New (Cmd+N), New Window (Cmd+Shift+N), Open, and Open Recent each open a separate window; every window keeps its own file, edit/preview state, and find panel. Cmd+W closes just that window (prompting on unsaved changes); Quit prompts per unsaved window
 - **Adaptive theme** — adapts automatically to macOS dark / light mode with custom colors
 - **Custom text color** — pick your own editor text color (Format > Text Color…), persisted across launches; Format > Reset Text Color restores the theme default
 - **Centered writing column** — adjustable column width (300–1200 px, default 720) with auto-centering margins
@@ -65,6 +66,7 @@ A document editor for macOS. Open and edit plain text, Markdown, and Word docume
 | Action | Shortcut |
 |---|---|
 | New | Cmd+N |
+| New Window | Cmd+Shift+N |
 | Open | Cmd+O |
 | Close | Cmd+W |
 | Save | Cmd+S |

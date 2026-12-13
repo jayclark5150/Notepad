@@ -98,6 +98,24 @@ Manual checks on a Mac (`make run`). Spec: `docs/writing-and-export-features.md`
 | C1 | Set a near-black custom text color (Format > Text Color…) in light mode, then switch the Mac to dark mode: editor text stays visible (falls back to white). The reverse (near-white color, switch to light mode) stays visible too | 2026-12-12 | F13: custom color invisible against the opposite-appearance background |
 | C2 | A mid-tone custom color (e.g. a blue/green) is still honored in both light and dark mode | 2026-12-12 | Contrast guard being too aggressive |
 
+## Multiple document windows (`main.mm`)
+
+Manual checks on a Mac (`make run`). 2.5.0 refactor: `AppDelegate` (menu + window
+set) + `EditorWindowController` per document; menu commands route via the
+responder chain.
+
+| ID | Check | Added | Guards against |
+|---|---|---|---|
+| M1 | New (Cmd+N) and New Window (Cmd+Shift+N) each open an additional empty window; the existing window stays open | 2026-12-12 | New replacing the current document |
+| M2 | Open (Cmd+O) and Open Recent open the chosen file in a new window | 2026-12-12 | Open replacing the current document |
+| M3 | With two+ windows, document commands (Save, Find, Bold, Format, View toggles, Preferences, Export, preview zoom) act on the focused window | 2026-12-12 | Menu commands hitting the wrong/first window |
+| M4 | The View ▸ Show Preview/Show Editor title and the Focus/Typewriter checkmarks reflect the focused window | 2026-12-12 | Stale menu state from another window |
+| M5 | Cmd+W on a clean window closes only it; on a dirty window it prompts (Save/Don't Save/Cancel) | 2026-12-12 | Closing without the unsaved guard |
+| M6 | Quit with several dirty windows prompts for each; Cancel aborts the quit | 2026-12-12 | Losing unsaved work on quit |
+| M7 | Closing the last window quits the app; opening a file from Finder while running opens a new window | 2026-12-12 | App left with no windows / file replacing a doc |
+| M8 | New windows cascade (don't stack exactly on top of each other) | 2026-12-12 | Windows landing in the same spot |
+| M9 | Dark/light appearance switch updates every open window | 2026-12-12 | Per-window appearance observer not firing |
+
 ## Findings log
 
 | ID | Date | Finding | Status |

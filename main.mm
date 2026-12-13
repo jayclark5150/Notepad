@@ -454,8 +454,20 @@ static const CGFloat kRulerWidth = 50.0;
 // MARK: - Application Delegate / Main Editor Window
 // ============================================================
 
-@interface AppDelegate : NSObject <NSApplicationDelegate, NPTextViewDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSToolbarDelegate, NSMenuDelegate, DropTargetDelegate>
-@property (nonatomic, strong) NSWindow              *window;
+@class EditorWindowController;
+
+// The application delegate owns the global menu and the set of open document
+// windows. Each document lives in its own EditorWindowController; menu commands
+// route to the focused window through the responder chain.
+@interface AppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@property (nonatomic, strong) NSMutableArray<EditorWindowController *> *editors;
+- (EditorWindowController *)openEditorWithPath:(NSString *)path;
+@end
+
+// One document window: the editor, preview, find panel, file state, and all the
+// per-document commands. An NSWindowController so it sits in the responder chain
+// after its window and receives the routed menu actions.
+@interface EditorWindowController : NSWindowController <NPTextViewDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSToolbarDelegate, NSMenuDelegate, DropTargetDelegate>
 @property (nonatomic, strong) NSTextView            *textView;
 @property (nonatomic, strong) NSScrollView          *scrollView;
 @property (nonatomic, strong) LineNumberRulerView   *rulerView;
@@ -471,7 +483,6 @@ static const CGFloat kRulerWidth = 50.0;
 @property (nonatomic, strong) WKWebView             *previewWebView;
 @property (nonatomic, strong) NSTimer               *previewTimer;
 @property (nonatomic, strong) NSTimer               *formatTimer;
-@property (nonatomic, strong) NSMenuItem            *previewMenuItem;
 @property (nonatomic, assign) BOOL                   editMode;          // YES=editor, NO=preview
 @property (nonatomic, assign) CGFloat                previewFontSize;
 @property (nonatomic, assign) BOOL                   previewResetScroll; // next preview load starts at top
@@ -485,10 +496,15 @@ static const CGFloat kRulerWidth = 50.0;
 @property (nonatomic, assign) BOOL                   typewriterMode;
 @property (nonatomic, assign) BOOL                   focusMode;
 @property (nonatomic, strong) NSPopUpButton         *headingStylePopup;
-@property (nonatomic, strong) NSMenu                *recentSubmenu;
 @property (nonatomic, strong) NSPanel               *prefsPanel;
 @property (nonatomic, assign) CGFloat                columnWidth;
 @property (nonatomic, assign) BOOL                   suppressSelectionFormat;
+- (instancetype)initWithFilePath:(NSString *)path;
+- (void)buildMenu;
+- (void)teardown;
+- (BOOL)loadFileAtPath:(NSString *)path;
+- (BOOL)doSave;
+- (NSAlert *)unsavedChangesAlertWithAction:(NSString *)action;
 @end
 
 static NSString *gPendingOpenPath = nil;
@@ -506,11 +522,30 @@ static NSString *const kCustomTextColorKey     = @"CustomTextColor";
 static NSString *const kWordGoalKey            = @"WordGoal";   // 0 = no goal
 static NSString *const kFocusModeKey           = @"FocusMode";
 
-@implementation AppDelegate
+@implementation EditorWindowController
 
 // ── Lifecycle ─────────────────────────────────────────────
 
-- (void)applicationDidFinishLaunching:(NSNotification *)note {
+- (instancetype)initWithFilePath:(NSString *)path {
+    self = [super initWithWindow:nil];
+    if (!self) return nil;
+    [self initDocumentState];
+    [self buildWindow];                 // creates and assigns self.window
+    _textView.continuousSpellCheckingEnabled =
+        [[NSUserDefaults standardUserDefaults] boolForKey:kSpellCheckKey];
+    // Each window tracks system appearance changes for its own views.
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:nil];
+    if (path) [self loadFileAtPath:path];
+    return self;
+}
+
+// Removes this window's observers so it can be released after it closes.
+- (void)teardown {
+    @try { [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"]; }
+    @catch (__unused NSException *e) {}
+}
+
+- (void)initDocumentState {
     _currentFontSize    = 18.0;
     _fontFamily         = @"mono";
     _currentLineSpacing = 0.0;
@@ -537,28 +572,6 @@ static NSString *const kFocusModeKey           = @"FocusMode";
     double savedColWidth = [[NSUserDefaults standardUserDefaults] doubleForKey:kColumnWidthKey];
     _columnWidth = (savedColWidth >= kColumnWidthMin && savedColWidth <= kColumnWidthMax)
                        ? savedColWidth : kColumnWidthDefault;
-
-    [self buildMenu];
-    [self buildWindow];
-
-    // Apply spell check pref after textView is created
-    _textView.continuousSpellCheckingEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:kSpellCheckKey];
-
-    [self.window makeKeyAndOrderFront:nil];
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-    }
-    if (gPendingOpenPath) {
-        NSString *path = gPendingOpenPath; gPendingOpenPath = nil;
-        [self loadFileAtPath:path];
-    }
-    // Observe system appearance changes
-    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:nil];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
@@ -570,55 +583,33 @@ static NSString *const kFocusModeKey           = @"FocusMode";
     }
 }
 
-- (BOOL)application:(NSApplication *)sender openFile:(NSString *)filename {
-    if (!_textView) {
-        gPendingOpenPath = [filename copy];
-        return YES;
-    }
-    if (_isDirty && ![self confirmDiscardWithAction:@"open another file"]) return NO;
-    return [self loadFileAtPath:filename];
-}
-
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
-    return YES;
-}
-
-- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    if (!_isDirty) return NSTerminateNow;
-    NSAlert *alert = [self unsavedChangesAlertWithAction:@"quit"];
-    NSModalResponse r = [alert runModal];
-    if (r == NSAlertFirstButtonReturn)  { return [self doSave] ? NSTerminateNow : NSTerminateCancel; }
-    if (r == NSAlertSecondButtonReturn) { return NSTerminateNow; }
-    return NSTerminateCancel;
-}
-
 // ── Window & Views ────────────────────────────────────────
 
 - (void)buildWindow {
     NSRect frame = NSMakeRect(0, 0, 820, 700);
-    _window = [[NSWindow alloc] initWithContentRect:frame
+    self.window = [[NSWindow alloc] initWithContentRect:frame
                                           styleMask:NSWindowStyleMaskTitled
                                                    | NSWindowStyleMaskResizable
                                                    | NSWindowStyleMaskClosable
                                                    | NSWindowStyleMaskMiniaturizable
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
-    _window.title    = @"Untitled — Notepad";
-    _window.delegate = self;
-    [_window center];
+    self.window.title    = @"Untitled — Notepad";
+    self.window.delegate = self;
+    [self.window center];
 
-    // Full-screen support + frame persistence
-    _window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
-    [_window setFrameAutosaveName:@"MainWindow"];
+    // Full-screen support. (No shared frame autosave — multiple windows would
+    // collide on one key; the app delegate cascades new windows instead.)
+    self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
 
     // Set up drop target as content view
-    DropTargetView *dropView = [[DropTargetView alloc] initWithFrame:_window.contentView.frame];
+    DropTargetView *dropView = [[DropTargetView alloc] initWithFrame:self.window.contentView.frame];
     dropView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     dropView.dropDelegate = self;
-    _window.contentView = dropView;
+    self.window.contentView = dropView;
 
     static const CGFloat kStatusBarHeight = 22.0;
-    NSRect cb = _window.contentView.bounds;
+    NSRect cb = self.window.contentView.bounds;
     CGFloat editH = cb.size.height - kStatusBarHeight;
     NSRect editFrame = NSMakeRect(0, kStatusBarHeight, cb.size.width, editH);
 
@@ -676,8 +667,8 @@ static NSString *const kFocusModeKey           = @"FocusMode";
     _previewWebView.navigationDelegate = self;
     _previewWebView.hidden           = YES;
 
-    [_window.contentView addSubview:_scrollView];
-    [_window.contentView addSubview:_previewWebView];
+    [self.window.contentView addSubview:_scrollView];
+    [self.window.contentView addSubview:_previewWebView];
 
     // ── Status bar ─────────────────────────────────────────
     _statusBar = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, cb.size.width, kStatusBarHeight)];
@@ -690,13 +681,13 @@ static NSString *const kFocusModeKey           = @"FocusMode";
     _statusBar.textColor        = [NSColor secondaryLabelColor];
     _statusBar.alignment        = NSTextAlignmentCenter;
     _statusBar.autoresizingMask = NSViewWidthSizable;
-    [_window.contentView addSubview:_statusBar];
+    [self.window.contentView addSubview:_statusBar];
 
     NSBox *separator = [[NSBox alloc] initWithFrame:NSMakeRect(0, kStatusBarHeight - 1,
                                                                 cb.size.width, 1)];
     separator.boxType          = NSBoxSeparator;
     separator.autoresizingMask = NSViewWidthSizable;
-    [_window.contentView addSubview:separator];
+    [self.window.contentView addSubview:separator];
 
     [self applyTheme];
     [self applyFont];
@@ -716,7 +707,7 @@ static NSString *const kFocusModeKey           = @"FocusMode";
     tb.delegate = self;
     tb.allowsUserCustomization = NO;
     tb.displayMode = NSToolbarDisplayModeIconOnly;
-    _window.toolbar = tb;
+    self.window.toolbar = tb;
 }
 
 // NSToolbarDelegate
@@ -965,7 +956,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 }
 
 - (BOOL)isDarkMode {
-    NSAppearanceName matched = [_window.effectiveAppearance
+    NSAppearanceName matched = [self.window.effectiveAppearance
         bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
     return [matched isEqualToString:NSAppearanceNameDarkAqua];
 }
@@ -1007,7 +998,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     _textView.backgroundColor     = bg;
     _textView.insertionPointColor = text;
     _scrollView.backgroundColor   = bg;
-    _window.backgroundColor       = bg;
+    self.window.backgroundColor       = bg;
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.lineSpacing = _currentLineSpacing;
     NSDictionary *typingAttrs = @{
@@ -1044,7 +1035,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                 keyEquivalent:@""];
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *prefsItem = [appMenu addItemWithTitle:@"Preferences…" action:@selector(showPreferences:) keyEquivalent:@","];
-    prefsItem.target = self;
+    prefsItem.target = nil;
     [appMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *servicesItem = [appMenu addItemWithTitle:@"Services" action:nil keyEquivalent:@""];
     NSMenu *servicesMenu = [[NSMenu alloc] initWithTitle:@"Services"];
@@ -1065,6 +1056,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *fileItem = [main addItemWithTitle:@"File" action:nil keyEquivalent:@""];
     NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
     [fileMenu addItemWithTitle:@"New"   action:@selector(newDocument:)  keyEquivalent:@"n"];
+    NSMenuItem *newWindowItem = [fileMenu addItemWithTitle:@"New Window"
+                                                    action:@selector(newWindow:)
+                                             keyEquivalent:@"n"];
+    newWindowItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
     [fileMenu addItemWithTitle:@"Open…" action:@selector(openDocument:) keyEquivalent:@"o"];
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
@@ -1077,10 +1072,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *revertItem = [fileMenu addItemWithTitle:@"Revert to Saved"
                                                  action:@selector(revertDocumentToSaved:)
                                           keyEquivalent:@""];
-    revertItem.target = self;
+    revertItem.target = nil;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *printItem = [fileMenu addItemWithTitle:@"Print…" action:@selector(printDocument:) keyEquivalent:@"p"];
-    printItem.target = self;
+    printItem.target = nil;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *exportItem = [fileMenu addItemWithTitle:@"Export" action:nil keyEquivalent:@""];
     NSMenu *exportMenu = [[NSMenu alloc] initWithTitle:@"Export"];
@@ -1089,13 +1084,13 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     [exportMenu addItemWithTitle:@"Export as Word…"  action:@selector(exportAsWord:)  keyEquivalent:@""];
     [exportMenu addItemWithTitle:@"Export as ePub…"  action:@selector(exportAsEPUB:)  keyEquivalent:@""];
     [exportMenu addItemWithTitle:@"Export as LaTeX…" action:@selector(exportAsLatex:) keyEquivalent:@""];
-    for (NSMenuItem *it in exportMenu.itemArray) it.target = self;
+    for (NSMenuItem *it in exportMenu.itemArray) it.target = nil;
     exportItem.submenu = exportMenu;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *recentItem = [fileMenu addItemWithTitle:@"Open Recent" action:nil keyEquivalent:@""];
-    _recentSubmenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
-    _recentSubmenu.delegate = self;
-    recentItem.submenu = _recentSubmenu;
+    NSMenu *recentSubmenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
+    recentSubmenu.delegate = (id)NSApp.delegate;   // the app delegate rebuilds it
+    recentItem.submenu = recentSubmenu;
     fileItem.submenu = fileMenu;
 
     // Edit menu
@@ -1120,23 +1115,23 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *findPanelItem = [findMenu addItemWithTitle:@"Find…"
                                                     action:@selector(showFindReplace:)
                                              keyEquivalent:@"f"];
-    findPanelItem.target = self;
+    findPanelItem.target = nil;
     NSMenuItem *findNextItem = [findMenu addItemWithTitle:@"Find Next"
                                                    action:@selector(findNextOccurrence:)
                                             keyEquivalent:@"g"];
-    findNextItem.target = self;
+    findNextItem.target = nil;
     NSMenuItem *findPrevItem = [findMenu addItemWithTitle:@"Find Previous"
                                                    action:@selector(findPreviousOccurrence:)
                                             keyEquivalent:@"G"];
-    findPrevItem.target = self;
+    findPrevItem.target = nil;
     NSMenuItem *useSelItem = [findMenu addItemWithTitle:@"Use Selection for Find"
                                                  action:@selector(useSelectionForFind:)
                                           keyEquivalent:@"e"];
-    useSelItem.target = self;
+    useSelItem.target = nil;
     NSMenuItem *jumpSelItem = [findMenu addItemWithTitle:@"Jump to Selection"
                                                   action:@selector(jumpToSelection:)
                                            keyEquivalent:@"j"];
-    jumpSelItem.target = self;
+    jumpSelItem.target = nil;
     findItem.submenu = findMenu;
     [editMenu addItem:[NSMenuItem separatorItem]];
 
@@ -1149,7 +1144,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *spellCheckItem = [spellingMenu addItemWithTitle:@"Check Spelling While Typing"
                                                          action:@selector(toggleSpellChecking:)
                                                   keyEquivalent:@""];
-    spellCheckItem.target = self;
+    spellCheckItem.target = nil;
     [spellingMenu addItemWithTitle:@"Check Grammar With Spelling"    action:@selector(toggleGrammarChecking:)             keyEquivalent:@""];
     [spellingMenu addItemWithTitle:@"Correct Spelling Automatically" action:@selector(toggleAutomaticSpellingCorrection:) keyEquivalent:@""];
     spellingItem.submenu = spellingMenu;
@@ -1204,7 +1199,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                                              action:@selector(applyParagraphStyle:)
                                       keyEquivalent:@""];
         si.tag    = (NSInteger)i;
-        si.target = self;
+        si.target = nil;
     }
     styleItem.submenu = styleMenu;
 
@@ -1221,7 +1216,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *serifItem = [familyMenu addItemWithTitle:@"Serif"
                                                   action:@selector(setFontSerif:)
                                            keyEquivalent:@""];
-    for (NSMenuItem *it in @[monoItem, sansItem, serifItem]) it.target = self;
+    for (NSMenuItem *it in @[monoItem, sansItem, serifItem]) it.target = nil;
     familyItem.submenu = familyMenu;
 
     NSMenuItem *sizeItem = [formatMenu addItemWithTitle:@"Size" action:nil keyEquivalent:@""];
@@ -1233,14 +1228,14 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                                                   action:@selector(fontSizeDown:)
                                            keyEquivalent:@"-"];
     biggerItem.target  = self;
-    smallerItem.target = self;
+    smallerItem.target = nil;
     [sizeMenu addItem:[NSMenuItem separatorItem]];
     for (NSNumber *pt in @[@10, @12, @14, @16, @18, @24, @36]) {
         NSMenuItem *it = [sizeMenu addItemWithTitle:[NSString stringWithFormat:@"%@ pt", pt]
                                             action:@selector(setFontSize:)
                                      keyEquivalent:@""];
         it.tag    = pt.integerValue;
-        it.target = self;
+        it.target = nil;
     }
     sizeItem.submenu = sizeMenu;
 
@@ -1261,7 +1256,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                                                action:@selector(setLineSpacing:)
                                         keyEquivalent:@""];
         it.tag    = (NSInteger)([spacings[label] doubleValue] * 10);
-        it.target = self;
+        it.target = nil;
     }
     spacingItem.submenu = spacingMenu;
 
@@ -1269,11 +1264,11 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *colorItem = [formatMenu addItemWithTitle:@"Text Color…"
                                                   action:@selector(showTextColorPicker:)
                                            keyEquivalent:@""];
-    colorItem.target = self;
+    colorItem.target = nil;
     NSMenuItem *resetColorItem = [formatMenu addItemWithTitle:@"Reset Text Color"
                                                        action:@selector(resetTextColor:)
                                                 keyEquivalent:@""];
-    resetColorItem.target = self;
+    resetColorItem.target = nil;
 
     formatItem.submenu = formatMenu;
 
@@ -1284,27 +1279,28 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     NSMenuItem *lineNumItem = [viewMenu addItemWithTitle:@"Toggle Line Numbers"
                                                   action:@selector(toggleLineNumbers:)
                                            keyEquivalent:@"l"];
-    lineNumItem.target = self;
+    lineNumItem.target = nil;
     lineNumItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
     NSMenuItem *twItem = [viewMenu addItemWithTitle:@"Typewriter Mode"
                                              action:@selector(toggleTypewriterMode:)
                                       keyEquivalent:@"t"];
-    twItem.target = self;
+    twItem.target = nil;
     twItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
     NSMenuItem *focusItem = [viewMenu addItemWithTitle:@"Focus Mode"
                                                 action:@selector(toggleFocusMode:)
                                          keyEquivalent:@"f"];
-    focusItem.target = self;
+    focusItem.target = nil;
     focusItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
 
     [viewMenu addItem:[NSMenuItem separatorItem]];
 
-    _previewMenuItem = [viewMenu addItemWithTitle:@"Show Preview"
-                                           action:@selector(toggleEditPreview:)
-                                    keyEquivalent:@"\\"];
-    _previewMenuItem.target = self;
+    // Title ("Show Preview" / "Show Editor") is set per key window in
+    // validateMenuItem:. target nil → routes to the focused window.
+    [viewMenu addItemWithTitle:@"Show Preview"
+                        action:@selector(toggleEditPreview:)
+                 keyEquivalent:@"\\"];
 
     [viewMenu addItem:[NSMenuItem separatorItem]];
 
@@ -1318,7 +1314,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                                                      action:@selector(previewFontSizeReset:)
                                               keyEquivalent:@"0"];
     for (NSMenuItem *it in @[previewBigger, previewSmaller, previewActual]) {
-        it.target = self;
+        it.target = nil;
         it.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
     }
 
@@ -1348,34 +1344,6 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     (void)boldFmt; (void)italicFmt; (void)underlineFmt; (void)strikeFmt;
     (void)alignLeftFmt; (void)alignCenterFmt; (void)alignRightFmt;
     (void)fontPanelItem;
-}
-
-// ── NSMenuDelegate (Open Recent) ──────────────────────────
-
-- (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (menu != _recentSubmenu) return;
-    [menu removeAllItems];
-    NSArray<NSURL *> *recent = [[NSDocumentController sharedDocumentController] recentDocumentURLs];
-    for (NSURL *url in recent) {
-        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:url.lastPathComponent
-                                                     action:@selector(openRecentFile:)
-                                              keyEquivalent:@""];
-        item.representedObject = url;
-        item.target = self;
-        [menu addItem:item];
-    }
-    if (recent.count > 0) [menu addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *clear = [[NSMenuItem alloc] initWithTitle:@"Clear Menu"
-                                                   action:@selector(clearRecentDocuments:)
-                                            keyEquivalent:@""];
-    clear.target = [NSDocumentController sharedDocumentController];
-    [menu addItem:clear];
-}
-
-- (IBAction)openRecentFile:(id)sender {
-    NSURL *url = [(NSMenuItem *)sender representedObject];
-    if (_isDirty && ![self confirmDiscardWithAction:@"open another file"]) return;
-    [self loadFileAtPath:url.path];
 }
 
 // ── NSTextViewDelegate ────────────────────────────────────
@@ -1483,9 +1451,9 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         if (_suppressSelectionFormat) {
             _suppressSelectionFormat = NO;
         } else {
-            __weak AppDelegate *weakSelf = self;
+            __weak EditorWindowController *weakSelf = self;
             dispatch_async(dispatch_get_main_queue(), ^{
-                AppDelegate *s = weakSelf;
+                EditorWindowController *s = weakSelf;
                 if (s && !s->_isHighlighting && ![s isRichTextMode] && s->_editMode)
                     [s applyWYSIWYMFormatting];
             });
@@ -1508,21 +1476,6 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 }
 
 // ── Actions ───────────────────────────────────────────────
-
-- (IBAction)newDocument:(id)sender {
-    if (_isDirty && ![self confirmDiscardWithAction:@"create a new document"]) return;
-    _currentFilePath = nil;
-    _fileFormat      = @"txt";
-    _isDirty = NO;
-    _textView.richText = NO;
-    [_textView.textStorage replaceCharactersInRange:NSMakeRange(0, _textView.string.length)
-                                         withString:@""];
-    [_textView.undoManager removeAllActions];
-    _previewResetScroll = YES;
-    [self applyTheme];
-    [self updateTitle];
-    [self updateStatusBar];
-}
 
 - (void)dropTargetDidReceiveFile:(NSString *)path {
     // Dropping a file replaces the current document, so honor the same
@@ -1647,18 +1600,6 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     [self updateStatusBar];
     [[NSDocumentController sharedDocumentController] noteNewRecentDocumentURL:[NSURL fileURLWithPath:path]];
     return YES;
-}
-
-- (IBAction)openDocument:(id)sender {
-    if (_isDirty && ![self confirmDiscardWithAction:@"open another file"]) return;
-
-    NSOpenPanel *panel = [NSOpenPanel openPanel];
-    panel.allowsMultipleSelection = NO;
-    panel.canChooseDirectories    = NO;
-    panel.allowedContentTypes     = @[];
-
-    if ([panel runModal] != NSModalResponseOK) return;
-    [self loadFileAtPath:panel.URL.path];
 }
 
 - (BOOL)doSave {
@@ -1833,6 +1774,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         item.state = _focusMode ? NSControlStateValueOn : NSControlStateValueOff;
         return ![self isRichTextMode];
     }
+    if (item.action == @selector(toggleEditPreview:)) {
+        item.title = _editMode ? @"Show Preview" : @"Show Editor";
+        return YES;
+    }
     return YES;
 }
 
@@ -1858,7 +1803,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 
 - (IBAction)printDocument:(id)sender {
     NSPrintOperation *op = [NSPrintOperation printOperationWithView:_textView];
-    [op runOperationModalForWindow:_window delegate:nil didRunSelector:nil contextInfo:nil];
+    [op runOperationModalForWindow:self.window delegate:nil didRunSelector:nil contextInfo:nil];
 }
 
 // ── Spell Checking ────────────────────────────────────────
@@ -2097,7 +2042,6 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     _editMode = !_editMode;
     _scrollView.hidden     = !_editMode;
     _previewWebView.hidden =  _editMode;
-    _previewMenuItem.title = _editMode ? @"Show Preview" : @"Show Editor";
     _previewResetScroll = YES;
     if (!_editMode) [self updatePreview];
     else if (_focusMode) [self applyFocusMode];
@@ -2120,11 +2064,11 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         return;
     }
     // Re-rendering (e.g. after a task box is clicked) keeps the reader's place.
-    __weak AppDelegate *weakSelf = self;
+    __weak EditorWindowController *weakSelf = self;
     [_previewWebView evaluateJavaScript:@"window.scrollY"
                       completionHandler:^(id result, NSError *error) {
         (void)error;
-        AppDelegate *s = weakSelf;
+        EditorWindowController *s = weakSelf;
         if (!s || s->_editMode) return;
         double y = [result isKindOfClass:[NSNumber class]] ? [result doubleValue] : 0;
         [s loadPreviewScrolledTo:y];
@@ -3390,10 +3334,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 
 - (void)updateTitle {
     NSString *name = _currentFilePath ? _currentFilePath.lastPathComponent : @"Untitled";
-    _window.title = _isDirty
+    self.window.title = _isDirty
         ? [NSString stringWithFormat:@"%@ — Notepad •", name]
         : [NSString stringWithFormat:@"%@ — Notepad",   name];
-    [_window setDocumentEdited:_isDirty];
+    [self.window setDocumentEdited:_isDirty];
 }
 
 - (BOOL)confirmDiscardWithAction:(NSString *)action {
@@ -3466,7 +3410,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         : @"Untitled";
     panel.nameFieldStringValue = [stem stringByAppendingPathExtension:ext];
 
-    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) {
             if (tempPath) [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
             return;
@@ -3568,7 +3512,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     panel.nameFieldStringValue = [stem stringByAppendingPathExtension:@"html"];
 
     NSString *html = [self standaloneExportHTML];
-    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) return;
         NSError *err = nil;
         [html writeToFile:panel.URL.path atomically:YES
@@ -3594,7 +3538,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         ? [NSURL fileURLWithPath:[_currentFilePath stringByDeletingLastPathComponent]
                      isDirectory:YES]
         : nil;
-    [panel beginSheetModalForWindow:_window completionHandler:^(NSModalResponse result) {
+    [panel beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse result) {
         if (result != NSModalResponseOK) return;
         ExportPDFRenderer *renderer = [[ExportPDFRenderer alloc] init];
         [renderer renderHTML:html baseURL:baseURL toPDF:panel.URL.path
@@ -3627,6 +3571,138 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     alert.informativeText = message;
     alert.alertStyle      = NSAlertStyleCritical;
     [alert runModal];
+}
+
+@end
+
+// ============================================================
+// MARK: - Application Delegate (document window manager)
+// ============================================================
+
+@implementation AppDelegate
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    _editors = [NSMutableArray array];
+
+    NSString *pending = gPendingOpenPath; gPendingOpenPath = nil;
+    EditorWindowController *first = [self openEditorWithPath:pending];
+    [first buildMenu];   // builds the one app-wide menu
+
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [NSApp activateIgnoringOtherApps:YES];
+#pragma clang diagnostic pop
+    }
+}
+
+// Creates a document window (optionally loading a file) and tracks it so it
+// stays alive until its window closes.
+- (EditorWindowController *)openEditorWithPath:(NSString *)path {
+    EditorWindowController *c = [[EditorWindowController alloc] initWithFilePath:path];
+    [_editors addObject:c];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(editorWindowWillClose:)
+                                                 name:NSWindowWillCloseNotification
+                                               object:c.window];
+    // Cascade each new window from the previous one so they don't stack exactly.
+    if (_editors.count > 1) {
+        NSWindow *prev = _editors[_editors.count - 2].window;
+        NSPoint origin = NSMakePoint(NSMinX(prev.frame), NSMaxY(prev.frame));
+        [c.window setFrameTopLeftPoint:[c.window cascadeTopLeftFromPoint:origin]];
+    }
+    [c.window makeKeyAndOrderFront:nil];
+    return c;
+}
+
+- (void)editorWindowWillClose:(NSNotification *)note {
+    NSWindow *w = note.object;
+    EditorWindowController *found = nil;
+    for (EditorWindowController *c in _editors) {
+        if (c.window == w) { found = c; break; }
+    }
+    if (!found) return;
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:NSWindowWillCloseNotification
+                                                  object:w];
+    [found teardown];
+    [_editors removeObject:found];
+}
+
+// ── File menu: New / New Window / Open ────────────────────
+
+- (IBAction)newDocument:(id)sender    { (void)sender; [self openEditorWithPath:nil]; }
+- (IBAction)newWindow:(id)sender      { (void)sender; [self openEditorWithPath:nil]; }
+
+- (IBAction)openDocument:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowsMultipleSelection = NO;
+    panel.canChooseDirectories    = NO;
+    panel.allowedContentTypes     = @[];
+    if ([panel runModal] != NSModalResponseOK) return;
+    [self openEditorWithPath:panel.URL.path];
+}
+
+- (BOOL)application:(NSApplication *)sender openFile:(NSString *)filename {
+    (void)sender;
+    if (!_editors) {           // launched by opening a file, before didFinishLaunching
+        gPendingOpenPath = [filename copy];
+        return YES;
+    }
+    [self openEditorWithPath:filename];
+    return YES;
+}
+
+// ── Open Recent (menu delegate on the recent submenu) ─────
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (![menu.title isEqualToString:@"Open Recent"]) return;
+    [menu removeAllItems];
+    NSArray<NSURL *> *recent = [[NSDocumentController sharedDocumentController] recentDocumentURLs];
+    for (NSURL *url in recent) {
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:url.lastPathComponent
+                                                     action:@selector(openRecentFile:)
+                                              keyEquivalent:@""];
+        item.representedObject = url;
+        item.target = self;
+        [menu addItem:item];
+    }
+    if (recent.count > 0) [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *clear = [[NSMenuItem alloc] initWithTitle:@"Clear Menu"
+                                                   action:@selector(clearRecentDocuments:)
+                                            keyEquivalent:@""];
+    clear.target = [NSDocumentController sharedDocumentController];
+    [menu addItem:clear];
+}
+
+- (IBAction)openRecentFile:(id)sender {
+    NSURL *url = [(NSMenuItem *)sender representedObject];
+    [self openEditorWithPath:url.path];
+}
+
+// ── Termination ───────────────────────────────────────────
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
+    (void)app;
+    return YES;
+}
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    for (EditorWindowController *c in [_editors copy]) {
+        if (!c.isDirty) continue;
+        [c.window makeKeyAndOrderFront:nil];
+        NSAlert *alert = [c unsavedChangesAlertWithAction:@"quit"];
+        NSModalResponse r = [alert runModal];
+        if (r == NSAlertFirstButtonReturn)       { if (![c doSave]) return NSTerminateCancel; }
+        else if (r == NSAlertSecondButtonReturn) { continue; }   // Don't Save
+        else                                     { return NSTerminateCancel; }
+    }
+    return NSTerminateNow;
 }
 
 @end
