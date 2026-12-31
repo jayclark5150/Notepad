@@ -1,14 +1,15 @@
 # Notepad (macOS)
 
-A document editor for macOS. Open and edit plain text, Markdown, and Word documents in a distraction-free, centered writing environment with seamless live Markdown rendering.
+A document editor for macOS. Open and edit plain text, Markdown, HTML, and Word documents in a distraction-free, centered writing environment with seamless live Markdown rendering.
 
-![macOS](https://img.shields.io/badge/macOS-12.0%2B-blue) ![Architecture](https://img.shields.io/badge/arch-arm64-green) ![Version](https://img.shields.io/badge/version-2.5.0-orange)
+![macOS](https://img.shields.io/badge/macOS-12.0%2B-blue) ![Architecture](https://img.shields.io/badge/arch-arm64-green) ![Version](https://img.shields.io/badge/version-2.6.0-orange)
 
 ## Features
 
 ### Document formats
 - **Plain Text** (.txt) — full read/write
-- **Markdown** (.md) — full read/write with seamless live rendering (WYSIWYM)
+- **Markdown** (.md) — full read/write with seamless live rendering (WYSIWYM); embedded HTML blocks render in the preview
+- **HTML** (.html / .htm) — edit the source; the preview renders the live page
 - **Word Document** (.docx) — native rich-text editing; bold, italic, underline, strikethrough, alignment, and heading styles preserved on save
 - **Legacy Word** (.doc) — opens as read-only text extraction; use Save As to save as .docx or .txt
 
@@ -23,6 +24,8 @@ A document editor for macOS. Open and edit plain text, Markdown, and Word docume
   - Click task-list boxes (`- [ ]` / `- [x]`) to tick them; the Markdown file is updated
   - Code blocks, and paragraphs that are only a `` `code` `` span, have a copy icon (top right)
   - Emoji shortcodes (`:joy:` → 😂, about 500 common GitHub names), `==highlight==`, subscript `H~2~O`, superscript `X^2^`
+  - **Embedded HTML** — a block that opens with an HTML formatting tag (e.g. `<div align="center">…</div>`) renders instead of being shown as text. The markup is sanitised first: `<script>`, `<iframe>`, `on*` event handlers and `javascript:` URLs are stripped, so an untrusted file can't run code
+  - Opening an `.html` / `.htm` file renders the full page in the preview (relative images, CSS and links resolve against the file's folder)
 - **Formatting toolbar** — Bold, Italic, Underline, Strikethrough, alignment buttons, and Heading Style popup (DOCX mode only)
 - **Format menu** — Bold / Italic / Underline / Strikethrough, text alignment (Left / Center / Right), Paragraph Style (Normal Text, Heading 1–6), Font family, Size (Bigger / Smaller plus 10–36 pt presets), Line Spacing, and Text Color
 - **Typewriter mode** — cursor stays vertically centered as you type (View > Typewriter Mode or Cmd+Shift+T)

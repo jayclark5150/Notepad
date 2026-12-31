@@ -955,6 +955,12 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     return [_fileFormat isEqualToString:@"docx"] || [_fileFormat isEqualToString:@"doc"];
 }
 
+// HTML documents are edited as plain-text source but the preview renders the
+// markup directly instead of running it through the Markdown renderer.
+- (BOOL)isHTMLMode {
+    return [_fileFormat isEqualToString:@"html"];
+}
+
 - (BOOL)isDarkMode {
     NSAppearanceName matched = [self.window.effectiveAppearance
         bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
@@ -1565,8 +1571,10 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         return YES;
     }
 
-    // Plain text / Markdown
-    _fileFormat = ([ext isEqualToString:@"md"] || [ext isEqualToString:@"markdown"]) ? @"md" : @"txt";
+    // Plain text / Markdown / HTML
+    if ([ext isEqualToString:@"md"] || [ext isEqualToString:@"markdown"])      _fileFormat = @"md";
+    else if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"])    _fileFormat = @"html";
+    else                                                                        _fileFormat = @"txt";
     // Try the system's encoding detection first (handles BOMs, UTF-16, etc.),
     // then fall back to UTF-8 and finally Latin-1 (which accepts any byte stream).
     NSStringEncoding usedEncoding = 0;
@@ -1636,6 +1644,7 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     if ([newExt isEqualToString:@"docx"])                                         _fileFormat = @"docx";
     else if ([newExt isEqualToString:@"doc"])                                     _fileFormat = @"doc";
     else if ([newExt isEqualToString:@"md"] || [newExt isEqualToString:@"markdown"]) _fileFormat = @"md";
+    else if ([newExt isEqualToString:@"html"] || [newExt isEqualToString:@"htm"])    _fileFormat = @"html";
     else                                                                           _fileFormat = @"txt";
 
     if (![self writeToPath:_currentFilePath]) {
@@ -2076,6 +2085,22 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
 }
 
 - (void)loadPreviewScrolledTo:(double)scrollY {
+    NSURL *baseURL = _currentFilePath
+        ? [NSURL fileURLWithPath:[_currentFilePath stringByDeletingLastPathComponent]
+                     isDirectory:YES]
+        : nil;
+
+    // HTML documents are rendered exactly as authored; only a tiny script is
+    // appended to restore the reader's scroll position across re-renders.
+    if ([self isHTMLMode]) {
+        NSString *src = _textView.string ?: @"";
+        NSString *doc = [src stringByAppendingFormat:
+            @"<script>window.addEventListener('load',function(){window.scrollTo(0,%g);});</script>",
+            scrollY];
+        [_previewWebView loadHTMLString:doc baseURL:baseURL];
+        return;
+    }
+
     BOOL dark = [self isDarkMode];
     NSString *fg           = dark ? @"#FFFFFF" : @"#000000";
     NSString *bg           = dark ? @"#000000" : @"#FFFFFF";
@@ -2134,10 +2159,6 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
         body,
         scrollY];
 
-    NSURL *baseURL = _currentFilePath
-        ? [NSURL fileURLWithPath:[_currentFilePath stringByDeletingLastPathComponent]
-                     isDirectory:YES]
-        : nil;
     [_previewWebView loadHTMLString:html baseURL:baseURL];
 }
 
@@ -2574,6 +2595,124 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
     return nil;
 }
 
+// Block-level HTML tags whose presence at the start of a line begins a raw
+// HTML passthrough region (CommonMark-style, ending at the next blank line).
+// Only formatting tags are listed; <script>, <iframe> &c. are deliberately
+// absent, so a line like "<script>…" is escaped as text rather than rendered.
++ (NSSet<NSString *> *)allowedHTMLTags {
+    static NSSet<NSString *> *tags;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tags = [NSSet setWithArray:@[
+            @"div", @"span", @"p", @"br", @"hr",
+            @"h1", @"h2", @"h3", @"h4", @"h5", @"h6",
+            @"b", @"strong", @"i", @"em", @"u", @"s", @"strike", @"del", @"ins",
+            @"mark", @"sub", @"sup", @"small", @"big", @"center", @"font",
+            @"a", @"img", @"picture", @"source", @"figure", @"figcaption",
+            @"ul", @"ol", @"li", @"dl", @"dt", @"dd",
+            @"table", @"thead", @"tbody", @"tfoot", @"tr", @"td", @"th",
+            @"caption", @"colgroup", @"col",
+            @"blockquote", @"pre", @"code", @"kbd", @"samp", @"var",
+            @"abbr", @"cite", @"q", @"time", @"wbr", @"details", @"summary",
+            @"section", @"article", @"header", @"footer", @"nav", @"aside",
+            @"main", @"address",
+        ]];
+    });
+    return tags;
+}
+
+// The tag name a "<"-led line opens with, lowercased, or nil if the line does
+// not begin with a recognisable HTML tag.
+- (NSString *)leadingHTMLTagName:(NSString *)trimmed {
+    if (trimmed.length < 2 || [trimmed characterAtIndex:0] != '<') return nil;
+    NSUInteger k = 1;
+    if (k < trimmed.length && [trimmed characterAtIndex:k] == '/') k++;
+    NSUInteger start = k;
+    while (k < trimmed.length) {
+        unichar c = [trimmed characterAtIndex:k];
+        BOOL nameChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9');
+        if (!nameChar) break;
+        k++;
+    }
+    if (k == start) return nil;
+    return [[trimmed substringWithRange:NSMakeRange(start, k - start)] lowercaseString];
+}
+
+- (BOOL)lineStartsHTMLBlock:(NSString *)trimmed {
+    NSString *name = [self leadingHTMLTagName:trimmed];
+    return name && [[[self class] allowedHTMLTags] containsObject:name];
+}
+
+// Clean one "<…>" tag: drop it entirely unless its name is allow-listed; strip
+// on*="…" event handlers and neutralise javascript:/vbscript: URLs on the rest.
+- (NSString *)sanitizeHTMLTag:(NSString *)tag {
+    if (tag.length < 3) return @"";
+    NSString *inner = [[tag substringWithRange:NSMakeRange(1, tag.length - 2)]
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    BOOL closing = [inner hasPrefix:@"/"];
+    NSString *afterSlash = closing ? [[inner substringFromIndex:1]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] : inner;
+    BOOL selfClose = [afterSlash hasSuffix:@"/"];
+    NSUInteger k = 0;
+    while (k < afterSlash.length) {
+        unichar c = [afterSlash characterAtIndex:k];
+        BOOL nameChar = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9');
+        if (!nameChar) break;
+        k++;
+    }
+    NSString *name = [[afterSlash substringToIndex:k] lowercaseString];
+    if (!name.length || ![[[self class] allowedHTMLTags] containsObject:name]) return @"";
+    if (closing) return [NSString stringWithFormat:@"</%@>", name];
+
+    NSMutableString *attrs = [[afterSlash substringFromIndex:k] mutableCopy];
+    if (selfClose && attrs.length)
+        [attrs deleteCharactersInRange:NSMakeRange(attrs.length - 1, 1)];
+    // Strip event handlers (onload=, onclick=, …) in any quoting style.
+    NSRegularExpression *onRe = [NSRegularExpression regularExpressionWithPattern:
+        @"\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)"
+        options:NSRegularExpressionCaseInsensitive error:nil];
+    [onRe replaceMatchesInString:attrs options:0 range:NSMakeRange(0, attrs.length) withTemplate:@""];
+    // Neutralise javascript:/vbscript: in URL-bearing attributes.
+    NSRegularExpression *jsRe = [NSRegularExpression regularExpressionWithPattern:
+        @"(href|src|xlink:href|action|formaction)\\s*=\\s*"
+        @"(\"\\s*(javascript|vbscript):[^\"]*\"|'\\s*(javascript|vbscript):[^']*'"
+        @"|(javascript|vbscript):[^\\s>]+)"
+        options:NSRegularExpressionCaseInsensitive error:nil];
+    [jsRe replaceMatchesInString:attrs options:0 range:NSMakeRange(0, attrs.length) withTemplate:@"$1=\"#\""];
+    return [NSString stringWithFormat:@"<%@%@%@>", name, attrs, selfClose ? @" /" : @""];
+}
+
+// Sanitise a raw HTML region: remove script/style-type elements with their
+// contents, then keep only allow-listed, cleaned tags. Text between tags is
+// left untouched (the user's own content).
+- (NSString *)sanitizeHTMLBlock:(NSString *)html {
+    NSMutableString *s = [html mutableCopy];
+    for (NSString *tag in @[@"script", @"style", @"iframe", @"object", @"embed",
+                            @"form", @"template", @"noscript", @"svg", @"math"]) {
+        NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+            [NSString stringWithFormat:@"<%@\\b[\\s\\S]*?</%@\\s*>", tag, tag]
+            options:NSRegularExpressionCaseInsensitive error:nil];
+        [re replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+    }
+    NSRegularExpression *tagRe = [NSRegularExpression regularExpressionWithPattern:@"<[^>]+>"
+                                                                          options:0 error:nil];
+    NSMutableString *out = [NSMutableString string];
+    __block NSUInteger last = 0;
+    [tagRe enumerateMatchesInString:s options:0 range:NSMakeRange(0, s.length)
+                         usingBlock:^(NSTextCheckingResult *m, NSMatchingFlags flags, BOOL *stop) {
+        (void)flags; (void)stop;
+        NSRange r = m.range;
+        if (r.location > last)
+            [out appendString:[s substringWithRange:NSMakeRange(last, r.location - last)]];
+        [out appendString:[self sanitizeHTMLTag:[s substringWithRange:r]]];
+        last = r.location + r.length;
+    }];
+    if (last < s.length) [out appendString:[s substringFromIndex:last]];
+    return [out copy];
+}
+
 - (NSString *)markdownToHTML:(NSString *)rawMD {
     BOOL dark = [self isDarkMode];
     NSString *codeBg     = dark ? @"#242424" : @"#E8E6E3";
@@ -2660,6 +2799,26 @@ static BOOL NPRunHasMarker(NSUInteger run, NSString *marker) {
                              [NSCharacterSet whitespaceCharacterSet]];
         if (!trimmed.length) {
             flushPara(); closeLists();
+            continue;
+        }
+
+        // Raw HTML block: a line opening with an allow-listed tag starts a
+        // passthrough region that runs until the next blank line. The region is
+        // sanitised (scripts/handlers/unknown tags removed) before rendering.
+        if ([self lineStartsHTMLBlock:trimmed]) {
+            flushPara(); closeLists();
+            NSMutableString *rawHTML = [NSMutableString string];
+            while (i < n) {
+                NSString *l = lines[i];
+                if (![[l stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceCharacterSet]] length]) break;
+                if (rawHTML.length) [rawHTML appendString:@"\n"];
+                [rawHTML appendString:l];
+                i++;
+            }
+            i--;   // outer loop re-increments; a blank line is handled next pass
+            [out appendString:[self sanitizeHTMLBlock:rawHTML]];
+            [out appendString:@"\n"];
             continue;
         }
 

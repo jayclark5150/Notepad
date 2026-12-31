@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.6.0] - 2026-12-31
+- **HTML documents** — `.html` / `.htm` files open as editable source and render as a live page in the preview (Cmd+\\). Relative images, stylesheets and links resolve against the document's folder. The status bar shows an `[HTML]` badge, and Save / Save As keep the format
+- **Embedded HTML in Markdown** — a line that opens with an HTML formatting tag (e.g. `<div align="center">…</div>`) now begins a raw-HTML block that renders in the preview instead of being escaped to text, running to the next blank line. This restores GitHub-style use of inline HTML for layout (centered headers, line breaks, tables, etc.)
+- **Security**: embedded HTML is sanitised before rendering, preserving the 2.3.4 hardening. Only an allow-list of formatting tags is kept; `<script>`, `<style>`, `<iframe>`, `<object>` and similar elements are removed with their contents, `on*` event handlers are stripped, and `javascript:` / `vbscript:` URLs are neutralised. A line opening with a non-formatting tag such as `<script>` is still escaped as plain text
+
 ## [2.5.0] - 2026-12-12
 - **Multiple document windows**: New (Cmd+N), New Window (Cmd+Shift+N), Open (Cmd+O), and Open Recent now each open in their own window instead of replacing the current document. Every window has its own file, edit/preview state, find panel, and unsaved-changes handling; Cmd+W closes just that window (prompting if it has unsaved changes), and Quit prompts for each window that still has changes. Internally the single app delegate was split into a slim `AppDelegate` that owns the global menu and the set of open windows, and an `EditorWindowController` per document; menu commands route to the focused window through the responder chain.
 
